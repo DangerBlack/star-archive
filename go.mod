@@ -1,4 +1,4 @@
-module github.com/cubbit/star-archive
+module github.com/DangerBlack/star-archive
 
 go 1.24.1
 

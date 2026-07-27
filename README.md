@@ -93,10 +93,20 @@ back. Verified in the test suite, including for a repo that had been "deleted".
 
 ## Setup
 
+Docker is the intended deployment:
+
 ```bash
+git clone https://github.com/DangerBlack/star-archive
+cd star-archive
 cp .env.example .env      # edit: token, bucket, S3 endpoint + creds
 docker compose up -d --build
 docker compose logs -f
+```
+
+Or build the binary directly — it needs `git` on PATH and nothing else:
+
+```bash
+go install github.com/DangerBlack/star-archive/cmd/star-archive@latest
 ```
 
 Estimate first — this really is a no-op:
@@ -378,9 +388,13 @@ git clone repo.bundle && cd repo && git log --oneline | head
 - Base images are not pinned by digest, so `git` CVEs are patched only when you
   rebuild.
 
-## License
+## License and affiliation
 
 [MIT](LICENSE).
+
+A **personal project** by [DangerBlack](https://github.com/DangerBlack). The
+views in this README are the author's own and represent no employer. Nothing here
+is endorsed by, or speaks for, any company.
 
 Archiving other people's repositories does not change their licensing. A bundle
 carries the upstream project's own license along with its history; this license
