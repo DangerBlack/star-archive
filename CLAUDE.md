@@ -242,6 +242,11 @@ Decisions to preserve:
   `refs/pull/*`. Unverified against a live repo; if actual disk >> estimate,
   that's the first thing to check, and a restricted refspec is the fix.
 - Secondary rate limits handled only insofar as GitHub sends `Retry-After`.
+- **`WORK_DIR` is wiped wholesale at the start of each run, not by suffix.** A run
+  killed mid-bundle leaves git's `<name>.bundle.lock`, which does not match
+  `*.bundle`; git then refuses to bundle that repo on every later run
+  ("Unable to create ... .lock: File exists"), blocking it permanently. Don't
+  narrow that cleanup back to a glob.
 - **The ref digest hashes SORTED `ls-remote` output.** Git does not guarantee
   advertisement order; hashing raw output risks a new digest for an unchanged
   repo, which would re-bundle and re-upload everything every run. Change

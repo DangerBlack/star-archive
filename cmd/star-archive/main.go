@@ -8,7 +8,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -154,8 +153,9 @@ func (app *App) run(ctx context.Context) (RunCounters, error) {
 			return counters, fmt.Errorf("creating %s: %w", d, err)
 		}
 	}
-	// Stale bundles from a killed run would otherwise accumulate.
-	cleanBundles(cfg.WorkDir)
+	// Leftovers from a killed run -- including git's .bundle.lock -- would
+	// otherwise block those repos on every subsequent run.
+	cleanWorkDir(cfg.WorkDir)
 
 	// Fail cleanly on a nearly-full volume rather than discovering it partway
 	// through a clone. Last run's archive stays intact either way.
@@ -294,15 +294,30 @@ func (app *App) archiveAll(ctx context.Context, repos []Repo) []Result {
 	return results
 }
 
-// cleanBundles removes leftover bundles from a previous killed run.
-func cleanBundles(dir string) {
+// cleanWorkDir empties the scratch directory at the start of a run.
+//
+// Everything here is disposable, so it removes ALL files rather than matching
+// "*.bundle". That matters: a run killed mid-bundle leaves git's
+// "<name>.bundle.lock" behind, which does not match that suffix, and git then
+// refuses to create the bundle again -- "Unable to create ... .lock: File
+// exists" -- permanently blocking that repo until someone cleans up by hand.
+func cleanWorkDir(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
+	removed := 0
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".bundle") {
-			os.Remove(filepath.Join(dir, e.Name()))
+		if e.IsDir() {
+			continue
 		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
+			removed++
+		}
+	}
+	if removed > 0 {
+		// Worth saying out loud: it means the previous run did not finish cleanly.
+		warnf("cleared %d leftover file(s) from %s (previous run ended abruptly)",
+			removed, dir)
 	}
 }

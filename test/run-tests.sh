@@ -261,6 +261,20 @@ chk "ping URL absent from output"   "$(echo "$out" | grep -c SECRETUUID)" "0"
 chk "token absent from disk"        "$(grep -rl ghp_testtoken123 "$TMP/data" "$HOME/.gitconfig" 2>/dev/null | wc -l)" "0"
 chk "token absent from S3 objects"  "$(grep -rl ghp_testtoken123 "$TMP/s3" 2>/dev/null | wc -l)" "0"
 
+group "Leftovers from a killed run do not block repos"
+# Regression: a run killed mid-bundle leaves git's "<name>.bundle.lock" in
+# WORK_DIR. It does not match "*.bundle", so a suffix-based cleanup missed it and
+# git then refused to bundle that repo on every subsequent run.
+mk_stars alpha
+rm -rf "$TMP/data"; mkdir -p "$TMP/data/work"
+: > "$TMP/data/work/acme__alpha.bundle.lock"          # stale lock
+: > "$TMP/data/work/acme__alpha.bundle"               # stale partial bundle
+out=$(run); rc=$?
+chk "run succeeds despite stale lock" "$rc" "0"
+chk "repo was archived, not failed"   "$(state | grep -o 'archived=1 fail=0' || state | grep -o 'archived=1')" "archived=1"
+chk "leftovers were reported"         "$(echo "$out" | grep -c 'leftover file')" "1"
+chk "work dir left clean"             "$(find "$TMP/data/work" -type f | wc -l)" "0"
+
 group "A digest stored by an older version is honoured, not re-uploaded"
 # The change detector now hashes SORTED ls-remote output, because advertisement
 # order is not guaranteed. Older versions hashed the raw output. Accepting both

@@ -150,7 +150,13 @@ func (a *Archiver) Archive(ctx context.Context, r Repo) Status {
 	}
 	bundle := filepath.Join(a.cfg.WorkDir,
 		strings.ReplaceAll(r.FullName, "/", "__")+".bundle")
-	defer os.Remove(bundle)
+	defer func() {
+		os.Remove(bundle)
+		// git creates "<bundle>.lock" while writing and removes it on success.
+		// Clear it on the failure path too, or the next run cannot bundle this
+		// repo at all.
+		os.Remove(bundle + ".lock")
+	}()
 
 	if out, err := runGit(ctx, a.cfg.GitTimeout,
 		"--git-dir="+target, "bundle", "create", bundle, "--all"); err != nil {
