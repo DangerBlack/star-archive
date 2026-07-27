@@ -59,9 +59,11 @@ you what `randomuser/tool` even was.
 
 ## Restoring
 
+Fetch the bundle with any S3 client, then clone it:
+
 ```bash
 aws s3 cp s3://$S3_BUCKET/github-stars/bundles/owner/repo.bundle . \
-  --endpoint-url $S3_ENDPOINT_URL
+  --endpoint-url $S3_ENDPOINT_URL      # or rclone, mc, the Cubbit console...
 git clone repo.bundle repo
 ```
 
@@ -100,8 +102,9 @@ need it.
 
 ## Configuration
 
-All configuration is generic `S3_*` — nothing is AWS-specific. The bundled `aws`
-CLI is just the S3 client, pointed at whatever endpoint you give it.
+All configuration is generic `S3_*` — nothing is AWS-specific. The binary speaks
+S3 natively (via the AWS SDK) and can be pointed at any endpoint; there is no
+`aws` CLI in the image.
 
 ### Required
 
@@ -140,6 +143,7 @@ CLI is just the S3 client, pointed at whatever endpoint you give it.
 | `DEST`              | `/data/repos` | Local mirrors (the working set)                 |
 | `WORK_DIR`          | `/data/work`  | Scratch space for bundles                       |
 | `STATE_DIR`         | `/data/state` | Run metadata and the local catalog              |
+| `MIN_FREE_MB`       | `2048`  | Refuse to start below this free space; 0 = no guard    |
 | `DELETE_REMOVED`    | —       | **Refused.** Kept only to warn if you set it          |
 
 ### Repo selection
@@ -234,16 +238,41 @@ append-only log of every repo that has ever disappeared, with a timestamp.
 - The container runs `read_only`, `cap_drop: ALL`, `no-new-privileges`.
 - Credentials are optional — omit them to use a role.
 
-**Known gap:** the container still runs as root. Adding a non-root `USER` is
-outstanding work.
+The container runs as **uid 10001, fully read-only, `cap_drop: ALL`,
+`no-new-privileges`**. Only `/data` is writable — git configuration is passed
+per-invocation instead of being written to a global config, and metadata is
+uploaded from memory, so no writable `HOME` or `/tmp` is required.
+
+There is **no `aws-cli` and no Python** in the image: S3 is spoken natively by
+the binary (43 MB total).
 
 ## Development
 
+A single static Go binary. `git` is invoked as a subprocess deliberately: the
+whole value of this tool is that bundles are produced by *real* git, not a
+reimplementation that might disagree about what a backup contains.
+
 ```bash
-bash -n backup.sh
-shellcheck -S info backup.sh
+make            # lint, spec, build
+make build      # -> ./star-archive
+make test       # the behavioral spec against the Go binary
+make test-shell # the same spec against the retired bash implementation
+make docker     # build the image
 ```
 
-The mocked-API test suite (fake `curl`/`aws`, local bare origins, simulated repo
-deletion, restore drill) is **not yet committed** — it lives in a scratch
-directory. Committing it as `test/` is outstanding work.
+`test/run-tests.sh` is the arbiter of correctness — 58 black-box assertions
+covering the deletion-detection path and a full restore drill. It only sets
+environment variables and inspects S3 keys, state files and log output, so it
+validates any implementation. `test/stubsrv` provides stub GitHub, S3 and
+health-ping endpoints so the suite hits no network.
+
+`legacy/backup.sh` is the original bash implementation, retired but still held to
+the same spec. See `CLAUDE.md` for why it was replaced.
+
+## Known gaps
+
+- Never run against a live GitHub account and real bucket.
+- `git clone --mirror` fetches every ref the remote advertises, which on GitHub
+  may include `refs/pull/*`. If actual disk use greatly exceeds the `DRY_RUN`
+  estimate, that is the first thing to check; a restricted refspec is the fix.
+- Secondary rate limits are handled only insofar as GitHub sends `Retry-After`.

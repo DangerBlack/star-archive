@@ -25,6 +25,8 @@ services:
       INCLUDE_REPOS: ${INCLUDE_REPOS:-}
       EXCLUDE_REPOS: ${EXCLUDE_REPOS:-}
       MAX_REPO_SIZE_MB: ${MAX_REPO_SIZE_MB:-0}
+      # --- safety ---
+      MIN_FREE_MB: ${MIN_FREE_MB:-2048}
       # --- git LFS ---
       MIRROR_LFS: ${MIRROR_LFS:-false}
       LFS_RETRY_AFTER_HOURS: ${LFS_RETRY_AFTER_HOURS:-168}
@@ -35,10 +37,9 @@ services:
       - star-data:/data
     restart: unless-stopped
     stop_grace_period: 5m
+    # Only /data needs to be writable: git config is passed per-invocation and
+    # metadata is uploaded from memory, so there is no writable HOME or /tmp.
     read_only: true
-    tmpfs:
-      - /tmp
-      - /root
     security_opt:
       - no-new-privileges:true
     cap_drop:

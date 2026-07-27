@@ -38,24 +38,48 @@ losing their own data. Every design decision below follows from that.
 
 ## Current state
 
-`backup.sh` (~690 lines bash) is **working, hardened, and green on the test
-suite**: 56/56 assertions, `shellcheck -S info` clean. Never run against a live
-account + real bucket.
+**Go is the implementation.** `cmd/star-archive`, a single static binary, green on
+the spec: 58/58. The retired bash version lives in `legacy/backup.sh` and still
+passes the same spec (`make test-shell`), which is how the port was validated.
 
-**Decision made: port to Go.** See "Port to Go" below. The test suite exists
-specifically so the port has a spec.
+Verified beyond the unit level: the **shipped container** was run end to end
+against stub endpoints — fresh archive, skip-unchanged, a simulated repo deletion
+(bundle retained + tombstoned), and a restore producing byte-identical content.
+
+Still never run against a live GitHub account + real bucket.
 
 ## File inventory
 
-| File                 | Purpose                                                     |
-|----------------------|-------------------------------------------------------------|
-| `backup.sh`          | Entry point. Everything.                                     |
-| `Dockerfile`         | Alpine + bash, git, git-lfs, curl, jq, aws-cli, coreutils.   |
-| `docker-compose.yml` | Daily/weekly loop with a persistent `/data` volume.          |
-| `.env.example`       | Template for token, bucket, S3 endpoint + creds.             |
-| `README.md`          | User-facing docs.                                            |
-| `test/run-tests.sh`  | **The behavioral spec.** Black-box, 56 assertions.           |
-| `test/mocks/{curl,aws}` | Fake HTTP + S3, materializing a local "bucket".           |
+| File                    | Purpose                                                  |
+|-------------------------|----------------------------------------------------------|
+| `cmd/star-archive/`     | The implementation. See per-file roles below.             |
+| `Dockerfile`            | Multi-stage: golang builder → alpine + git + git-lfs.     |
+| `docker-compose.yml`    | Weekly loop, persistent `/data`, read-only + non-root.    |
+| `Makefile`              | `build` / `test` / `test-shell` / `lint` / `docker`.      |
+| `.env.example`          | Template for token, bucket, S3 endpoint + creds.          |
+| `README.md`             | User-facing docs.                                         |
+| `test/run-tests.sh`     | **The behavioral spec.** Black-box, 58 assertions.        |
+| `test/stubsrv/`         | Stub GitHub + S3 + ping endpoints for the Go path.        |
+| `test/mocks/{curl,aws}` | PATH mocks, used only for `IMPL=shell`.                   |
+| `legacy/backup.sh`      | Retired bash version; held to the same spec.              |
+| `.github/workflows/ci.yml` | gofmt, vet, both specs, shellcheck, image build.       |
+
+### Go file roles
+
+| File            | Responsibility                                              |
+|-----------------|-------------------------------------------------------------|
+| `main.go`       | config load, run orchestration, worker pool, schedule loop   |
+| `config.go`     | the env contract; every default lives here                   |
+| `github.go`     | API client, pagination, rate limits, existence probe         |
+| `archive.go`    | ls-remote digest, mirror, bundle, verify, LFS                |
+| `s3.go`         | uploader; exposes only Put, no delete path exists            |
+| `classify.go`   | validation, selection, **vanished-repo classification**      |
+| `state.go`      | STATE_DIR layout, ref digests, manifest, counters            |
+| `health.go`     | ping styles, `fatal()`                                       |
+| `healthcheck.go`| `-healthcheck` probe for the container HEALTHCHECK           |
+| `diskguard.go`  | free-space guard                                             |
+| `gitauth.go`    | per-invocation git config (see gotcha below)                 |
+| `logging.go`    | log format + secret redaction                                |
 
 ## S3 layout
 
@@ -153,34 +177,50 @@ exactly one terminal ping per run (`die()` exits before `do_run()` can ping —
 don't "fix" that by adding a ping in `run_backup`); the URL is a secret and is
 never logged; bodies carry counters only, never git output.
 
-## Port to Go (next major task)
+## Why Go (done)
 
-Reason: at ~690 lines with 10 `jq` calls, bash is past its useful range here.
-Five real bugs in this project traced directly to bash's untyped-text model:
-progress lines corrupting the repo list, logs written into the data file, results
-recovered with `grep -c '^OK'`, raw NUL bytes in a jq program, and
-`local a=... b="$a"` evaluating empty.
+Bash was retired at ~690 lines with 10 `jq` calls. Five real bugs in this project
+traced directly to its untyped-text model: progress lines corrupting the repo
+list, logs written into the data file, results recovered with `grep -c '^OK'`,
+raw NUL bytes in a jq program, and `local a=... b="$a"` evaluating empty. None of
+those are expressible in Go — a worker returns a typed `Status`, JSON is a
+struct, logging goes to a logger.
 
-User's constraints: **Go, not Python** (dependency management, startup cost).
-Plan:
-- `main.go` (config + loop), `github.go` (API + ls-remote), `archive.go`
-  (mirror/bundle/verify), `s3.go` (upload), `classify.go` (vanished-repo logic),
-  `state.go`.
-- **Keep the behavioral contract identical** — same env var names, same
-  `last_run` format, same S3 layout, same exit codes — so `test/run-tests.sh`
-  stays the arbiter. Point it at the binary with `BACKUP_CMD`.
-- **Shell out to `git`, do not use `go-git`.** The value here is that bundles are
-  a real git artifact; a reimplementation shouldn't decide what backups look
-  like.
-- `aws-sdk-go-v2` for S3. Note this breaks the `mocks/aws` strategy, so Go tests
-  need an `httptest` S3 stub; keep `run-tests.sh` valid by either shelling out to
-  `aws` or pointing the SDK at a local stub endpoint.
-- Fold in while porting: non-root `USER` in the image, and a free-space guard.
+User explicitly rejected Python (dependency management, startup cost, breakage).
 
-## Known limitations / gotchas
+Decisions to preserve:
+- **Shell out to `git`; never `go-git`.** The value of this tool is that bundles
+  are real git artifacts. A reimplementation must not decide what backups
+  contain.
+- **`aws-sdk-go-v2` for S3, no `aws` CLI.** That also removes Python from the
+  image entirely. `Uploader` exposes only `Put*` — there is no delete method to
+  call by accident.
+- **The spec is implementation-agnostic and must stay that way.** It only sets
+  env vars and inspects S3 keys, state files and log output. Log phrases it greps
+  for are part of the contract; changing wording breaks it deliberately.
+- `GITHUB_API_BASE` exists so the suite can point at a stub. It is not
+  documented for users.
 
-- **Runs as root** — no `USER` in the Dockerfile. Outstanding.
-- **No free-space guard** — a full volume is only discovered when git fails.
+## Hard-won gotchas — read before touching
+
+- **`safe.directory` cannot be set via `-c` or `GIT_CONFIG_*`.** Git ignores it
+  from those sources on purpose (honoring it would defeat the ownership check).
+  It must be in a config *file*, so the Dockerfile runs
+  `git config --system --add safe.directory '*'` at build time as root. Without
+  this, mirrors on a volume owned by another uid fail with "dubious ownership".
+- **Everything else is passed per-invocation** (`gitConfigArgs()`), not written
+  to a global config. That is what allows `read_only: true` with no writable
+  `HOME`. Do not "simplify" it back to `git config --global`.
+- **`git bundle verify` needs `--git-dir`.** Without it: "need a repository to
+  verify a bundle" — and since verification failure blocks upload, this silently
+  archived nothing until fixed.
+- **Never hardcode env literals in `docker-compose.yml`.** A literal
+  `DRY_RUN: "false"` overrode `.env` and the shell, so the README's own dry-run
+  command performed a full real backup of 408 repos. Everything must be
+  `${VAR:-default}`. Also, `docker compose run` only forwards variables that
+  appear in the `environment:` block — `RUN_ONCE` was missing entirely.
+- **Binding a stub to `0.0.0.0` makes `Addr()` report `[::]`**, which is not a
+  usable URL host; `stubsrv` therefore has a separate `-advertise` flag.
 - Private starred repos need `repo` scope on a classic token; a **fine-grained
   read-only** token is strongly preferred (a backup tool should never hold push
   rights).
@@ -190,20 +230,22 @@ Plan:
   that's the first thing to check, and a restricted refspec is the fix.
 - Secondary rate limits handled only insofar as GitHub sends `Retry-After`.
 - `aws-cli` version comes from Alpine's package; unpinned.
-- `HEALTHCHECK` staleness threshold is a fixed 48h and doesn't scale with
-  `INTERVAL_HOURS` (now 168 by default — this is inconsistent and should be fixed).
-- `xargs -n2` relies on names/URLs being whitespace-free, which the validators
-  guarantee. Don't loosen `valid_full_name` without switching to `-0`.
+- `-healthcheck` derives its staleness threshold from `INTERVAL_HOURS` (2x), so
+  it no longer disagrees with the schedule the way the old fixed 48h did.
 
 ## Backlog
 
-1. **Port to Go** (above).
-2. **Non-root `USER`** + free-space guard.
-3. **`HEALTHCHECK` threshold** derived from `INTERVAL_HOURS`.
-4. **Kubernetes CronJob manifest** (`RUN_ONCE=true` + schedule).
-5. **CI** — run `test/run-tests.sh` + shellcheck on push.
-6. **Richer notifications** — Slack/email with per-repo failure detail.
-7. Verify the `refs/pull/*` hypothesis against a live run.
+1. **Run it for real** — live GitHub account + Cubbit bucket. Everything to date
+   is against stubs. Enable bucket versioning first.
+2. **Verify the `refs/pull/*` hypothesis** on the live run: compare `du -sk` of
+   `DEST` against the `DRY_RUN` estimate. If much larger, add a restricted
+   refspec (heads + tags).
+3. **Kubernetes CronJob manifest** (`RUN_ONCE=true` + schedule).
+4. **Richer notifications** — Slack/email with per-repo failure detail;
+   `HEALTHCHECK_URL` already covers up/down.
+5. **Pin the base images** by digest and set a rebuild cadence (git CVEs are the
+   main remote attack surface).
+6. Consider deleting `legacy/` once the live run has succeeded a few times.
 
 ## Conventions
 

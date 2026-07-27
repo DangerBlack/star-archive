@@ -1,6 +1,9 @@
-# Real configuration: contains the GitHub token, S3 credentials and the
-# healthcheck ping URL. Never commit this.
+# Real configuration: GitHub token, S3 credentials, healthcheck ping URL.
 .env
+
+# Build output
+/star-archive
+/test/stubsrv/stubsrv
 
 # Local data / test leftovers
 data/

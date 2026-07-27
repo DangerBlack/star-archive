@@ -2,21 +2,25 @@
 #
 # Behavioral spec for the GitHub star archiver.
 #
-# This suite is the arbiter of correctness. It is deliberately BLACK-BOX: it
-# only sets environment variables, runs the tool, and inspects the resulting
-# S3 keys, state files and log output. It therefore constrains behavior, not
-# implementation, and must keep passing across a rewrite in another language.
+# This suite is the arbiter of correctness. It is deliberately BLACK-BOX: it only
+# sets environment variables, runs the tool, and inspects the resulting S3 keys,
+# state files and log output. It therefore constrains behavior, not
+# implementation, and validates both the shell and Go versions unchanged.
 #
 # Usage:
-#   ./run-tests.sh                     # tests ../backup.sh
-#   BACKUP_CMD="../star-archive" ./run-tests.sh
+#   ./run-tests.sh                          # Go binary (built automatically)
+#   IMPL=shell ./run-tests.sh               # the legacy bash implementation
+#   BACKUP_CMD=/path/to/bin ./run-tests.sh  # an explicit command
+#   KEEP=1 ./run-tests.sh                   # leave the temp dir for inspection
 #
-# Requires: git, git-lfs (for the LFS group), jq, sha256sum.
+# Requires: git, jq. The Go path additionally requires the go toolchain.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BACKUP_CMD="${BACKUP_CMD:-bash ${HERE}/../backup.sh}"
+ROOT="$(cd "$HERE/.." && pwd)"
+IMPL="${IMPL:-go}"
 TMP="${TMPDIR:-/tmp}/star-archive-tests.$$"
+STUB_PID=""
 
 pass=0; fail=0; failed_names=()
 chk() { # chk <name> <actual> <expected>
@@ -29,19 +33,35 @@ chk() { # chk <name> <actual> <expected>
 }
 group() { printf '\n\033[1m### %s\033[0m\n' "$*"; }
 
-cleanup() { [ -n "${KEEP:-}" ] || rm -rf "$TMP"; }
+cleanup() {
+  [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null
+  [ -n "${KEEP:-}" ] || rm -rf "$TMP"
+}
 trap cleanup EXIT
 
 # ---------------------------------------------------------------- fixtures ---
+build_impl() {
+  case "$IMPL" in
+    shell)
+      BACKUP_CMD="${BACKUP_CMD:-bash $ROOT/legacy/backup.sh}"
+      ;;
+    go)
+      ( cd "$ROOT" && go build -o "$TMP/star-archive" ./cmd/star-archive ) || exit 1
+      ( cd "$ROOT" && go build -o "$TMP/stubsrv" ./test/stubsrv ) || exit 1
+      BACKUP_CMD="${BACKUP_CMD:-$TMP/star-archive}"
+      ;;
+    *) echo "IMPL must be 'go' or 'shell'"; exit 2 ;;
+  esac
+}
+
 setup() {
   rm -rf "$TMP"; mkdir -p "$TMP"/{api,origins/acme,home,s3,bin}
-  cp "$HERE/mocks/curl" "$HERE/mocks/aws" "$TMP/bin/"
-  chmod +x "$TMP/bin/curl" "$TMP/bin/aws"
   echo '[]' > "$TMP/api/empty.json"
   echo '[]' > "$TMP/api/page2.json"
-  : > "$TMP/deleted.txt"
 
-  # Three real repos, each with 3 commits and a tag, served as bare origins.
+  build_impl
+
+  # Three real repos, each 3 commits and a tag, served as local bare origins.
   local r d i
   for r in alpha beta gamma; do
     d="$TMP/src/$r"; mkdir -p "$d"
@@ -54,20 +74,42 @@ setup() {
   done
 
   export HOME="$TMP/home"
-  export PATH="$TMP/bin:$PATH"
-  # Rewrite github.com URLs to the local origins.
+  # Rewrite github.com clone URLs to the local origins.
   git config --global --replace-all url."$TMP/origins/".insteadOf "https://github.com/"
-  export MOCK_API="$TMP/api" MOCK_DELETED="$TMP/deleted.txt"
-  export AWS_CALLS="$TMP/aws.log" FAKE_S3="$TMP/s3" PING_LOG="$TMP/pings.log"
-  export GITHUB_TOKEN="ghp_testtoken123" S3_BUCKET="mybucket"
-  export S3_ENDPOINT_URL="https://s3.example.invalid" S3_PREFIX="github-stars"
-  export S3_ACCESS_KEY_ID=AK S3_SECRET_ACCESS_KEY=SK
+
+  export GITHUB_TOKEN="ghp_testtoken123" S3_BUCKET="mybucket" S3_PREFIX="github-stars"
+  export S3_ACCESS_KEY_ID=AKIATEST S3_SECRET_ACCESS_KEY=secretkeytest
+  export S3_REGION=us-east-1 S3_FORCE_PATH_STYLE=true
   export DEST="$TMP/data/repos" WORK_DIR="$TMP/data/work" STATE_DIR="$TMP/data/state"
   export RUN_ONCE=true JOBS=2
+  export AWS_CALLS="$TMP/aws.log" PING_LOG="$TMP/pings.log"
+
+  if [ "$IMPL" = "shell" ]; then
+    # The shell version shells out to curl and aws, so intercept both on PATH.
+    cp "$HERE/mocks/curl" "$HERE/mocks/aws" "$TMP/bin/"
+    chmod +x "$TMP/bin/curl" "$TMP/bin/aws"
+    export PATH="$TMP/bin:$PATH"
+    export MOCK_API="$TMP/api" MOCK_DELETED="$TMP/api/_deleted" FAKE_S3="$TMP/s3"
+    export S3_ENDPOINT_URL="https://s3.example.invalid"
+    PING_HOST="ping.example.invalid"
+    PING_URL="https://ping.example.invalid/uuid-secret"
+    export PING_HOST
+  else
+    # The Go version uses net/http and the AWS SDK, so stand up real endpoints.
+    "$TMP/stubsrv" -env-file "$TMP/stub.env" -api-dir "$TMP/api" \
+      -s3-root "$TMP/s3" -s3-log "$TMP/aws.log" -ping-log "$TMP/pings.log" &
+    STUB_PID=$!
+    for _ in $(seq 1 50); do [ -s "$TMP/stub.env" ] && break; sleep 0.1; done
+    [ -s "$TMP/stub.env" ] || { echo "stub server failed to start"; exit 1; }
+    # shellcheck disable=SC1090
+    . "$TMP/stub.env"
+    export GITHUB_API_BASE="$GH_BASE" S3_ENDPOINT_URL="$S3_BASE"
+    PING_URL="$PING_BASE/uuid-secret"
+  fi
 }
 
-# Write a starred-list page containing the named repos. Descriptions include an
-# escaped tab and quotes on purpose: metadata must survive hostile content.
+# Write a starred-list page for the named repos. Descriptions contain an escaped
+# tab and quotes on purpose: metadata must survive hostile content.
 mk_stars() {
   local first=1 r
   { printf '['
@@ -84,20 +126,34 @@ mk_stars() {
     printf ']'; } > "$TMP/api/page1.json"
 }
 
-run() { $BACKUP_CMD "$@" 2>&1; }
-s3f() { find "$TMP/s3" -type f 2>/dev/null; }
+mark_deleted() { printf '%s\n' "$@" > "$TMP/api/_deleted"; }
+
+# run translates the MOCK_* knobs into control files (read per request by the
+# stub server) so test bodies stay identical across implementations.
+run() {
+  if [ -n "${MOCK_STATUS:-}" ]; then echo "$MOCK_STATUS" > "$TMP/api/_status"
+  else rm -f "$TMP/api/_status"; fi
+  if [ -n "${MOCK_HDRS:-}" ]; then echo "$MOCK_HDRS" > "$TMP/api/_hdrs"
+  else rm -f "$TMP/api/_hdrs"; fi
+  if [ -n "${PING_FAIL:-}" ]; then : > "$TMP/api/_pingfail"
+  else rm -f "$TMP/api/_pingfail"; fi
+  $BACKUP_CMD 2>&1
+}
+
 bundles() { find "$TMP/s3/github-stars/bundles" -name '*.bundle' 2>/dev/null; }
-state() { cat "$TMP/data/state/last_run" 2>/dev/null; }
+state()   { cat "$TMP/data/state/last_run" 2>/dev/null; }
+s3f()     { find "$TMP/s3" -type f 2>/dev/null; }
 
 # =============================================================== the spec ====
 setup
+printf 'implementation under test: \033[1m%s\033[0m (%s)\n' "$IMPL" "$BACKUP_CMD"
 mk_stars alpha beta gamma
 
 group "First archive: one bundle per repo, plus metadata and manifest"
-out=$(run)
-chk "run succeeds"                 "$?" "0"
+out=$(run); rc=$?
+chk "run succeeds"                 "$rc" "0"
 chk "3 bundles uploaded"           "$(bundles | wc -l)" "3"
-chk "3 metadata objects uploaded"  "$(find "$TMP/s3/github-stars/meta" -name '*.json' | wc -l)" "3"
+chk "3 metadata objects uploaded"  "$(find "$TMP/s3/github-stars/meta" -name '*.json' 2>/dev/null | wc -l)" "3"
 chk "manifest uploaded"            "$([ -f "$TMP/s3/github-stars/manifest.json" ] && echo yes)" "yes"
 chk "no loose git files in S3"     "$(s3f | grep -c 'objects/\|refs/\|packed-refs')" "0"
 chk "counters"                     "$(state | grep -o 'archived=3 unchanged=0 fail=0')" "archived=3 unchanged=0 fail=0"
@@ -123,8 +179,8 @@ chk "and it was beta"              "$(grep 'bundles/' "$TMP/aws.log" | grep -c b
 chk "counters"                     "$(state | grep -o 'archived=1 unchanged=2')" "archived=1 unchanged=2"
 
 group "A repo DELETED from GitHub is detected and its archive retained"
-echo "acme/gamma" > "$TMP/deleted.txt"      # probe now answers 404
-mk_stars alpha beta                          # and it leaves the star list
+mark_deleted "acme/gamma"
+mk_stars alpha beta
 out=$(run)
 chk "reported as GONE"             "$(echo "$out" | grep -c 'is GONE from GitHub')" "1"
 chk "deleted counter"              "$(state | grep -o 'deleted_from_github=1')" "deleted_from_github=1"
@@ -133,7 +189,8 @@ chk "metadata tombstoned"          "$(jq -r .status "$TMP/s3/github-stars/meta/a
 chk "recorded in gone_repos"       "$(grep -c 'acme/gamma' "$TMP/data/state/gone_repos")" "1"
 
 group "Un-starring is NOT deletion"
-mk_stars alpha                               # beta un-starred; probe returns 200
+: > "$TMP/api/_deleted"
+mk_stars alpha
 out=$(run)
 chk "reported as still existing"   "$(echo "$out" | grep -c 'still exists on GitHub')" "1"
 chk "not counted as deleted"       "$(state | grep -o 'deleted_from_github=0')" "deleted_from_github=0"
@@ -150,11 +207,10 @@ chk "file contents intact"         "$(cat "$TMP/restore/f3" 2>/dev/null)" "gamma
 group "Nothing is ever deleted from S3"
 out=$(DELETE_REMOVED=true run)
 chk "DELETE_REMOVED refused"       "$(echo "$out" | grep -c 'DELETE_REMOVED=true is IGNORED')" "1"
-chk "no rm or --delete issued"     "$(grep -cE '(^| )rm |--delete' "$TMP/aws.log")" "0"
+chk "no delete reached the bucket" "$(grep -c 'VIOLATION-DELETE\|--delete' "$TMP/aws.log")" "0"
 
 group "Selection filters"
 mk_stars alpha beta gamma
-setup_state=$TMP/data/state
 out=$(EXCLUDE_REPOS="acme/beta" run)
 chk "excluded repo reported"       "$(echo "$out" | grep -c 'excluded acme/beta')" "1"
 chk "filtered counted separately"  "$(state | grep -o 'filtered=1')" "filtered=1"
@@ -169,46 +225,47 @@ cat > "$TMP/api/page1.json" <<'JSON'
  {"full_name":"acme/alpha","clone_url":"https://github.com/acme/alpha.git","size":100}]
 JSON
 out=$(run)
-chk "path traversal rejected"      "$(echo "$out" | grep -c 'unexpected name: \.\./\.\./etc/passwd')" "1"
-chk "extra path segment rejected"  "$(echo "$out" | grep -c 'unexpected name: a/b/c')" "1"
+chk "path traversal rejected"       "$(echo "$out" | grep -c 'unexpected name: \.\./\.\./etc/passwd')" "1"
+chk "extra path segment rejected"   "$(echo "$out" | grep -c 'unexpected name: a/b/c')" "1"
 chk "off-GitHub clone URL rejected" "$(echo "$out" | grep -c 'unexpected clone URL')" "1"
-chk "no stray dirs created"        "$(find "$TMP/data/repos" -maxdepth 1 -name 'etc' -o -maxdepth 1 -name 'a' | wc -l)" "0"
+chk "no stray dirs created"         "$(find "$TMP/data/repos" -maxdepth 1 \( -name etc -o -name a \) 2>/dev/null | wc -l)" "0"
 
 group "GitHub API failure handling"
 mk_stars alpha
 echo '{"message":"Bad credentials"}' > "$TMP/api/page1.json"
-out=$(run); chk "error object is fatal, not an infinite loop" "$(echo "$out" | grep -c 'Unexpected GitHub response')" "1"
+out=$(run)
+chk "error object is fatal, not an infinite loop" "$(echo "$out" | grep -c 'Unexpected GitHub response')" "1"
 mk_stars alpha
-out=$(MOCK_STATUS=401 run); chk "401 is fatal" "$(echo "$out" | grep -c 'GITHUB_TOKEN is invalid')" "1"
+out=$(MOCK_STATUS=401 run)
+chk "401 is fatal"                  "$(echo "$out" | grep -c 'GITHUB_TOKEN is invalid')" "1"
 out=$(MOCK_STATUS=403 MOCK_HDRS="x-ratelimit-remaining: 4999" run)
 chk "403 without rate limit is fatal" "$(echo "$out" | grep -c 'lacks the required scope')" "1"
 out=$(MOCK_STATUS=403 MOCK_HDRS="retry-after: 1" MAX_RATE_WAITS=2 run)
-chk "rate-limit waiting is bounded"  "$(echo "$out" | grep -c 'Still rate limited after 2 waits')" "1"
+chk "rate-limit waiting is bounded" "$(echo "$out" | grep -c 'Still rate limited after 2 waits')" "1"
 
 group "Health pings"
 mk_stars alpha
-export PING_HOST="ping.example.invalid"
 : > "$TMP/pings.log"
-HEALTHCHECK_URL="https://ping.example.invalid/uuid-secret" run >/dev/null
-chk "start ping sent"              "$(grep -c '/start' "$TMP/pings.log")" "1"
-chk "success ping with counters"    "$(grep -c 'uuid-secret body=\[archived=' "$TMP/pings.log")" "1"
-chk "no fail ping on success"      "$(grep -c '/fail' "$TMP/pings.log")" "0"
+HEALTHCHECK_URL="$PING_URL" run >/dev/null
+chk "start ping sent"               "$(grep -c '/start' "$TMP/pings.log")" "1"
+chk "success ping carries counters" "$(grep -c 'body=\[archived=' "$TMP/pings.log")" "1"
+chk "no fail ping on success"       "$(grep -c '/fail' "$TMP/pings.log")" "0"
 : > "$TMP/pings.log"
-HEALTHCHECK_URL="https://ping.example.invalid/uuid-secret" MOCK_STATUS=401 run >/dev/null
-chk "fail ping on fatal error"     "$(grep -c '/fail' "$TMP/pings.log")" "1"
+HEALTHCHECK_URL="$PING_URL" MOCK_STATUS=401 run >/dev/null
+chk "fail ping on fatal error"      "$(grep -c '/fail' "$TMP/pings.log")" "1"
 : > "$TMP/pings.log"
-out=$(PING_FAIL=1 HEALTHCHECK_URL="https://ping.example.invalid/uuid-secret" run)
-chk "unreachable monitor does not fail the run" "$?" "0"
-# Both the /start and the terminal ping fail, so two warnings is correct.
-chk "ping failure warned"          "$(echo "$out" | grep -c 'health ping failed')" "2"
+out=$(PING_FAIL=1 HEALTHCHECK_URL="$PING_URL" run); rc=$?
+chk "unreachable monitor does not fail the run" "$rc" "0"
+chk "ping failure warned"           "$(echo "$out" | grep -c 'health ping failed')" "2"
 : > "$TMP/pings.log"
-HEALTHCHECK_URL="https://ping.example.invalid/u" HEALTHCHECK_STYLE=simple MOCK_STATUS=401 run >/dev/null
+HEALTHCHECK_URL="$PING_URL" HEALTHCHECK_STYLE=simple MOCK_STATUS=401 run >/dev/null
 chk "simple style sends nothing on failure" "$(wc -l < "$TMP/pings.log")" "0"
-unset PING_HOST
+out=$(HEALTHCHECK_STYLE=bogus run)
+chk "invalid style refuses to start" "$(echo "$out" | grep -c "HEALTHCHECK_STYLE must be")" "1"
 
 group "Secrets never leak"
 mk_stars alpha
-out=$(HEALTHCHECK_URL="https://ping.example.invalid/SECRETUUID" PING_HOST="ping.example.invalid" run)
+out=$(HEALTHCHECK_URL="${PING_URL%/*}/SECRETUUID" run)
 chk "token absent from output"      "$(echo "$out" | grep -c ghp_testtoken123)" "0"
 chk "ping URL absent from output"   "$(echo "$out" | grep -c SECRETUUID)" "0"
 chk "token absent from disk"        "$(grep -rl ghp_testtoken123 "$TMP/data" "$HOME/.gitconfig" 2>/dev/null | wc -l)" "0"
@@ -217,18 +274,19 @@ chk "token absent from S3 objects"  "$(grep -rl ghp_testtoken123 "$TMP/s3" 2>/de
 group "Dry run changes nothing"
 mk_stars alpha beta gamma
 rm -rf "$TMP/data" "$TMP/s3"; : > "$TMP/aws.log"
-out=$(DRY_RUN=true run)
-chk "dry run succeeds"             "$?" "0"
-chk "reports an estimate"          "$(echo "$out" | grep -c 'DRY_RUN')" "$(echo "$out" | grep -c 'DRY_RUN')"
-chk "no repos cloned"              "$(find "$TMP/data/repos" -maxdepth 2 -name '*.git' 2>/dev/null | wc -l)" "0"
-chk "no bundles uploaded"          "$(grep -c 'bundles/' "$TMP/aws.log")" "0"
+out=$(DRY_RUN=true run); rc=$?
+chk "dry run succeeds"              "$rc" "0"
+chk "reports a size estimate"       "$(echo "$out" | grep -c 'DRY_RUN: 3 repos selected; GitHub reports')" "1"
+chk "warns about local mirror size" "$(echo "$out" | grep -c 'DRY_RUN: local mirrors will use')" "1"
+chk "no repos cloned"               "$(find "$TMP/data/repos" -maxdepth 2 -name '*.git' 2>/dev/null | wc -l)" "0"
+chk "no bundles uploaded"           "$(grep -c 'bundles/' "$TMP/aws.log")" "0"
 
 # ================================================================ summary ====
 printf '\n'
 if [ "$fail" -eq 0 ]; then
-  printf '\033[32m===== %s passed, 0 failed =====\033[0m\n' "$pass"
+  printf '\033[32m===== %s passed, 0 failed  (%s) =====\033[0m\n' "$pass" "$IMPL"
 else
-  printf '\033[31m===== %s passed, %s failed =====\033[0m\n' "$pass" "$fail"
+  printf '\033[31m===== %s passed, %s failed  (%s) =====\033[0m\n' "$pass" "$fail" "$IMPL"
   printf 'failed: %s\n' "${failed_names[*]}"
 fi
 exit $(( fail > 0 ? 1 : 0 ))

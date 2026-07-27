@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      - name: Formatting
+        run: |
+          unformatted=$(gofmt -l ./cmd ./test/stubsrv)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: make build
+
+      # The behavioral spec. It is the arbiter of correctness -- if this fails,
+      # the change is wrong regardless of how it looks.
+      - name: Spec (Go)
+        run: ./test/run-tests.sh
+
+      # The retired bash implementation must keep passing the same spec, since
+      # it is the reference the port was validated against.
+      - name: Spec (legacy bash)
+        run: IMPL=shell ./test/run-tests.sh
+
+      - name: Shellcheck the legacy implementation and the suite
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S info legacy/backup.sh
+          shellcheck -S warning test/run-tests.sh test/mocks/curl test/mocks/aws
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t star-archive:ci .
+      - name: Image runs unprivileged and reports its healthcheck
+        run: |
+          test "$(docker run --rm --entrypoint id star-archive:ci -u)" != "0"
+          docker run --rm star-archive:ci -healthcheck && exit 1 || true
