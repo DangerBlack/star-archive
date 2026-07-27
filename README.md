@@ -87,9 +87,41 @@ DRY_RUN=true RUN_ONCE=true docker compose run --rm star-backup
 ## Bucket configuration
 
 **Enable versioning.** With stable keys, versioning *is* your history: each
-change to a repo creates a new version of its bundle. Add a lifecycle rule
-expiring **noncurrent** versions after however long you want history (90 days
-is reasonable), or old bundles accumulate forever.
+change to a repo creates a new version of its bundle.
+
+**Add a lifecycle policy.** A ready-made one is in
+[`examples/lifecycle.json`](examples/lifecycle.json):
+
+```bash
+aws s3api put-bucket-lifecycle-configuration --bucket "$S3_BUCKET" \
+  --endpoint-url "$S3_ENDPOINT_URL" \
+  --lifecycle-configuration file://examples/lifecycle.json
+```
+
+It does three things:
+
+1. **Aborts incomplete multipart uploads after 7 days.** Large bundles are
+   uploaded multipart, and an interrupted run leaves orphaned parts that are
+   billed but do not show up in an ordinary object listing. This is the rule
+   people forget, and the one most likely to cost you money quietly.
+2. **Expires noncurrent bundle versions** after 90 days, keeping at least the 3
+   most recent. Each change writes a *whole* new bundle, not a delta, so without
+   this the bucket grows by the size of every changed repo every week, forever.
+3. **Expires noncurrent metadata versions** after 30 days — metadata churns more
+   (star counts move) and matters less.
+
+> **Never add an `Expiration` rule on current versions.** That deletes the
+> archive itself. A rule like "expire objects after 365 days" would destroy
+> exactly what this tool exists to preserve. Only ever expire
+> `NoncurrentVersion*` and incomplete uploads.
+
+A repo deleted from GitHub stops receiving new versions, so its last good bundle
+stays *current* and is never touched by these rules. That is deliberate: the
+archive of a vanished repo must not age out.
+
+**If you also enable Object Lock**, keep its retention period **shorter than**
+the noncurrent expiry above, or lifecycle deletions will fail against locked
+versions and the rules will silently stop reclaiming space.
 
 **Object Lock (WORM) is a good fit and fully supported here**, because this tool
 only ever writes — it never deletes. Combined with a bucket default retention,

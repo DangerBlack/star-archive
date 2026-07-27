@@ -1,0 +1,25 @@
+{
+  "Rules": [
+    {
+      "ID": "abort-incomplete-multipart",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "github-stars/" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    },
+    {
+      "ID": "expire-old-bundle-versions",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "github-stars/bundles/" },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 90,
+        "NewerNoncurrentVersions": 3
+      }
+    },
+    {
+      "ID": "expire-old-metadata-versions",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "github-stars/meta/" },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 30 }
+    }
+  ]
+}
