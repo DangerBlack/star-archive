@@ -1,37 +1,44 @@
 # Test suite
 
-`run-tests.sh` is the behavioral spec for this tool. It is the arbiter of
-correctness across implementations.
+`run-tests.sh` is the behavioral spec for this tool, and the arbiter of
+correctness: if it fails, the change is wrong regardless of how it looks.
 
 ## Running
 
 ```bash
-./run-tests.sh                              # tests ../backup.sh
-BACKUP_CMD="../star-archive" ./run-tests.sh # tests a compiled binary
+./run-tests.sh                              # builds and tests ../cmd/star-archive
+BACKUP_CMD=/path/to/binary ./run-tests.sh   # test an explicit binary
 KEEP=1 ./run-tests.sh                       # leave the temp dir for inspection
 ```
 
-Requires `git`, `jq`, `sha256sum`. Runs in a few seconds, hits no network.
+Requires `git`, `jq`, `sha256sum` and the go toolchain. Runs in a few seconds and
+hits no network.
 
 ## Why it's black-box
 
-The suite only sets environment variables, runs the tool, and inspects the
-resulting S3 keys, state files and log output. It never sources the script or
-calls internal functions. That is deliberate: it constrains *behavior*, so the
-same suite validates a rewrite in another language.
+The suite only sets environment variables, runs the binary, and inspects the
+resulting S3 keys, state files and log output. It never calls internal functions.
+That is deliberate: it constrains *behavior*, so it survives refactors and would
+validate a reimplementation.
 
-`BACKUP_CMD` is the only knob needed to point it at a different implementation.
+`BACKUP_CMD` is the only knob needed to point it at a different build. This is how
+the Go port was validated — the same suite passed against the original bash
+implementation before it was removed.
 
-## How the mocks work
+## How the stub server works
 
-- **`mocks/curl`** stands in for every HTTP call: the paginated starred list,
-  the single-repo existence probe (which is how repo deletion is detected), and
-  health pings. `MOCK_STATUS` / `MOCK_HDRS` force error responses;
-  `MOCK_DELETED` lists repos whose probe should return 404.
-- **`mocks/aws`** materializes a local directory tree standing in for the
-  bucket, so tests assert on exact S3 keys. It deliberately supports **only**
-  `cp` and `sync` — if the tool ever issues an `rm` or `--delete`, the mock
-  exits non-zero rather than quietly handling it.
+- **`stubsrv`** serves the three endpoints the tool talks to, on ephemeral ports:
+  - *GitHub*: the paginated starred list, and the single-repo existence probe
+    that distinguishes a deleted repo from an un-starred one.
+  - *S3*: PutObject plus the full multipart dance (initiate / part / complete),
+    materializing a directory tree so tests assert on exact keys. Any `DELETE`,
+    or a POST carrying a bulk-delete payload, is recorded as
+    `VIOLATION-DELETE` and answered 403 — the never-delete guarantee is enforced
+    by the fixture, not merely asserted.
+  - *Health pings*: logged with their bodies.
+- Control files in the api dir (`_status`, `_hdrs`, `_pingfail`, `_deleted`) are
+  read per request, so the suite can change server behavior between runs without
+  restarting it.
 - Real git repositories are created as local bare origins, and
   `url.<path>.insteadOf` rewrites `https://github.com/` to point at them. So
   clones, fetches, bundling and restores all exercise real git.
@@ -52,6 +59,7 @@ same suite validates a rewrite in another language.
 | API failures | error objects, 401, 403-scope, bounded rate-limit waiting |
 | Health pings | start/success/fail, monitor outage doesn't fail the run |
 | Secrets | token and ping URL absent from logs, disk and S3 |
+| Large bundles | multipart upload; reassembled object restores bit-exact |
 | Dry run | genuinely changes nothing |
 
 ## Adding a case

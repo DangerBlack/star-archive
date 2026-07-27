@@ -39,8 +39,13 @@ losing their own data. Every design decision below follows from that.
 ## Current state
 
 **Go is the implementation.** `cmd/star-archive`, a single static binary, green on
-the spec: 58/58. The retired bash version lives in `legacy/backup.sh` and still
-passes the same spec (`make test-shell`), which is how the port was validated.
+the spec: 65/65.
+
+The original bash version has been **deleted**. It was kept only long enough to
+validate the port — both implementations passed the same suite — and was then
+removed because it could not run in the shipped image at all (no bash, curl, jq
+or aws-cli), so it was not a real fallback. Recover it with
+`git show fd12e8d:backup.sh` if ever needed.
 
 Verified beyond the unit level: the **shipped container** was run end to end
 against stub endpoints — fresh archive, skip-unchanged, a simulated repo deletion
@@ -55,14 +60,12 @@ Still never run against a live GitHub account + real bucket.
 | `cmd/star-archive/`     | The implementation. See per-file roles below.             |
 | `Dockerfile`            | Multi-stage: golang builder → alpine + git + git-lfs.     |
 | `docker-compose.yml`    | Weekly loop, persistent `/data`, read-only + non-root.    |
-| `Makefile`              | `build` / `test` / `test-shell` / `lint` / `docker`.      |
+| `Makefile`              | `build` / `test` / `lint` / `fmt` / `docker`.              |
 | `.env.example`          | Template for token, bucket, S3 endpoint + creds.          |
 | `README.md`             | User-facing docs.                                         |
-| `test/run-tests.sh`     | **The behavioral spec.** Black-box, 58 assertions.        |
-| `test/stubsrv/`         | Stub GitHub + S3 + ping endpoints for the Go path.        |
-| `test/mocks/{curl,aws}` | PATH mocks, used only for `IMPL=shell`.                   |
-| `legacy/backup.sh`      | Retired bash version; held to the same spec.              |
-| `.github/workflows/ci.yml` | gofmt, vet, both specs, shellcheck, image build.       |
+| `test/run-tests.sh`     | **The behavioral spec.** Black-box, 65 assertions.        |
+| `test/stubsrv/`         | Stub GitHub + S3 (incl. multipart) + ping endpoints.      |
+| `.github/workflows/ci.yml` | gofmt, vet, spec, shellcheck, image build.             |
 
 ### Go file roles
 
@@ -255,7 +258,7 @@ Decisions to preserve:
    `HEALTHCHECK_URL` already covers up/down.
 5. **Pin the base images** by digest and set a rebuild cadence (git CVEs are the
    main remote attack surface).
-6. Consider deleting `legacy/` once the live run has succeeded a few times.
+6. ~~Delete `legacy/`~~ — done.
 
 ## Conventions
 

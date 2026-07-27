@@ -262,19 +262,16 @@ reimplementation that might disagree about what a backup contains.
 ```bash
 make            # lint, spec, build
 make build      # -> ./star-archive
-make test       # the behavioral spec against the Go binary
-make test-shell # the same spec against the retired bash implementation
+make test       # the behavioral spec
 make docker     # build the image
 ```
 
-`test/run-tests.sh` is the arbiter of correctness — 58 black-box assertions
-covering the deletion-detection path and a full restore drill. It only sets
-environment variables and inspects S3 keys, state files and log output, so it
-validates any implementation. `test/stubsrv` provides stub GitHub, S3 and
-health-ping endpoints so the suite hits no network.
-
-`legacy/backup.sh` is the original bash implementation, retired but still held to
-the same spec. See `CLAUDE.md` for why it was replaced.
+`test/run-tests.sh` is the arbiter of correctness — 65 black-box assertions
+covering the deletion-detection path, multipart uploads and two full restore
+drills. It only sets environment variables and inspects S3 keys, state files and
+log output, so it constrains behavior rather than implementation.
+`test/stubsrv` provides stub GitHub, S3 and health-ping endpoints, so the suite
+exercises the real binary over real HTTP without touching the network.
 
 ## Known gaps
 

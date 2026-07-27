@@ -4,21 +4,19 @@
 #
 # This suite is the arbiter of correctness. It is deliberately BLACK-BOX: it only
 # sets environment variables, runs the tool, and inspects the resulting S3 keys,
-# state files and log output. It therefore constrains behavior, not
-# implementation, and validates both the shell and Go versions unchanged.
+# state files and log output. It constrains behavior, not implementation, so it
+# stays valid across refactors and would validate a reimplementation.
 #
 # Usage:
-#   ./run-tests.sh                          # Go binary (built automatically)
-#   IMPL=shell ./run-tests.sh               # the legacy bash implementation
-#   BACKUP_CMD=/path/to/bin ./run-tests.sh  # an explicit command
+#   ./run-tests.sh                          # builds and tests ./cmd/star-archive
+#   BACKUP_CMD=/path/to/bin ./run-tests.sh  # test an explicit binary
 #   KEEP=1 ./run-tests.sh                   # leave the temp dir for inspection
 #
-# Requires: git, jq. The Go path additionally requires the go toolchain.
+# Requires: git, jq and the go toolchain. Hits no network.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-IMPL="${IMPL:-go}"
 TMP="${TMPDIR:-/tmp}/star-archive-tests.$$"
 STUB_PID=""
 
@@ -40,26 +38,14 @@ cleanup() {
 trap cleanup EXIT
 
 # ---------------------------------------------------------------- fixtures ---
-build_impl() {
-  case "$IMPL" in
-    shell)
-      BACKUP_CMD="${BACKUP_CMD:-bash $ROOT/legacy/backup.sh}"
-      ;;
-    go)
-      ( cd "$ROOT" && go build -o "$TMP/star-archive" ./cmd/star-archive ) || exit 1
-      ( cd "$ROOT" && go build -o "$TMP/stubsrv" ./test/stubsrv ) || exit 1
-      BACKUP_CMD="${BACKUP_CMD:-$TMP/star-archive}"
-      ;;
-    *) echo "IMPL must be 'go' or 'shell'"; exit 2 ;;
-  esac
-}
-
 setup() {
-  rm -rf "$TMP"; mkdir -p "$TMP"/{api,origins/acme,home,s3,bin}
+  rm -rf "$TMP"; mkdir -p "$TMP"/{api,origins/acme,home,s3}
   echo '[]' > "$TMP/api/empty.json"
   echo '[]' > "$TMP/api/page2.json"
 
-  build_impl
+  ( cd "$ROOT" && go build -o "$TMP/star-archive" ./cmd/star-archive ) || exit 1
+  ( cd "$ROOT" && go build -o "$TMP/stubsrv" ./test/stubsrv ) || exit 1
+  BACKUP_CMD="${BACKUP_CMD:-$TMP/star-archive}"
 
   # Three real repos, each 3 commits and a tag, served as local bare origins.
   local r d i
@@ -84,28 +70,17 @@ setup() {
   export RUN_ONCE=true JOBS=2
   export AWS_CALLS="$TMP/aws.log" PING_LOG="$TMP/pings.log"
 
-  if [ "$IMPL" = "shell" ]; then
-    # The shell version shells out to curl and aws, so intercept both on PATH.
-    cp "$HERE/mocks/curl" "$HERE/mocks/aws" "$TMP/bin/"
-    chmod +x "$TMP/bin/curl" "$TMP/bin/aws"
-    export PATH="$TMP/bin:$PATH"
-    export MOCK_API="$TMP/api" MOCK_DELETED="$TMP/api/_deleted" FAKE_S3="$TMP/s3"
-    export S3_ENDPOINT_URL="https://s3.example.invalid"
-    PING_HOST="ping.example.invalid"
-    PING_URL="https://ping.example.invalid/uuid-secret"
-    export PING_HOST
-  else
-    # The Go version uses net/http and the AWS SDK, so stand up real endpoints.
-    "$TMP/stubsrv" -env-file "$TMP/stub.env" -api-dir "$TMP/api" \
-      -s3-root "$TMP/s3" -s3-log "$TMP/aws.log" -ping-log "$TMP/pings.log" &
-    STUB_PID=$!
-    for _ in $(seq 1 50); do [ -s "$TMP/stub.env" ] && break; sleep 0.1; done
-    [ -s "$TMP/stub.env" ] || { echo "stub server failed to start"; exit 1; }
-    # shellcheck disable=SC1090
-    . "$TMP/stub.env"
-    export GITHUB_API_BASE="$GH_BASE" S3_ENDPOINT_URL="$S3_BASE"
-    PING_URL="$PING_BASE/uuid-secret"
-  fi
+  # Stub GitHub, S3 and health-ping endpoints, so the real binary is exercised
+  # over real HTTP without touching the network.
+  "$TMP/stubsrv" -env-file "$TMP/stub.env" -api-dir "$TMP/api" \
+    -s3-root "$TMP/s3" -s3-log "$TMP/aws.log" -ping-log "$TMP/pings.log" &
+  STUB_PID=$!
+  for _ in $(seq 1 50); do [ -s "$TMP/stub.env" ] && break; sleep 0.1; done
+  [ -s "$TMP/stub.env" ] || { echo "stub server failed to start"; exit 1; }
+  # shellcheck disable=SC1090
+  . "$TMP/stub.env"
+  export GITHUB_API_BASE="$GH_BASE" S3_ENDPOINT_URL="$S3_BASE"
+  PING_URL="$PING_BASE/uuid-secret"
 }
 
 # Write a starred-list page for the named repos. Descriptions contain an escaped
@@ -161,7 +136,7 @@ s3f()     { find "$TMP/s3" -type f 2>/dev/null; }
 
 # =============================================================== the spec ====
 setup
-printf 'implementation under test: \033[1m%s\033[0m (%s)\n' "$IMPL" "$BACKUP_CMD"
+printf 'binary under test: \033[1m%s\033[0m\n' "$BACKUP_CMD"
 mk_stars alpha beta gamma
 
 group "First archive: one bundle per repo, plus metadata and manifest"
@@ -296,13 +271,8 @@ out=$(S3_PART_SIZE_MB=5 run); rc=$?
 chk "run succeeds"                  "$rc" "0"
 chk "large bundle reached S3"       "$([ -f "$TMP/s3/github-stars/bundles/acme/big.bundle" ] && echo yes)" "yes"
 chk "counters"                      "$(state | grep -o 'archived=1')" "archived=1"
-if [ "$IMPL" = "go" ]; then
-  # Mechanism check: only the Go path drives multipart itself. The legacy shell
-  # version delegates to `aws s3 cp`, which handles chunking internally, so the
-  # mock never sees these calls.
-  chk "multipart was initiated"     "$(grep -c 'mpu-init .*big.bundle' "$TMP/aws.log")" "1"
-  chk "more than one part uploaded" "$([ "$(grep -c 'mpu-part' "$TMP/aws.log")" -ge 2 ] && echo yes)" "yes"
-fi
+chk "multipart was initiated"       "$(grep -c 'mpu-init .*big.bundle' "$TMP/aws.log")" "1"
+chk "more than one part uploaded"   "$([ "$(grep -c 'mpu-part' "$TMP/aws.log")" -ge 2 ] && echo yes)" "yes"
 # The reassembled bundle must be byte-identical, or multipart ordering is wrong.
 rm -rf "$TMP/bigrestore"
 git clone -q "$TMP/s3/github-stars/bundles/acme/big.bundle" "$TMP/bigrestore" 2>/dev/null
@@ -322,9 +292,9 @@ chk "no bundles uploaded"           "$(grep -c 'bundles/' "$TMP/aws.log")" "0"
 # ================================================================ summary ====
 printf '\n'
 if [ "$fail" -eq 0 ]; then
-  printf '\033[32m===== %s passed, 0 failed  (%s) =====\033[0m\n' "$pass" "$IMPL"
+  printf '\033[32m===== %s passed, 0 failed =====\033[0m\n' "$pass"
 else
-  printf '\033[31m===== %s passed, %s failed  (%s) =====\033[0m\n' "$pass" "$fail" "$IMPL"
+  printf '\033[31m===== %s passed, %s failed =====\033[0m\n' "$pass" "$fail"
   printf 'failed: %s\n' "${failed_names[*]}"
 fi
 exit $(( fail > 0 ? 1 : 0 ))
