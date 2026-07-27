@@ -242,6 +242,11 @@ Decisions to preserve:
   `refs/pull/*`. Unverified against a live repo; if actual disk >> estimate,
   that's the first thing to check, and a restricted refspec is the fix.
 - Secondary rate limits handled only insofar as GitHub sends `Retry-After`.
+- **`JOBS` (4) governs one phase, deliberately.** Splitting probe concurrency
+  from archive concurrency was considered and rejected: at 408 repos the
+  `ls-remote` sweep costs ~100s at JOBS=4, which is noise on a weekly schedule
+  and not worth a second knob plus a phase boundary. Raise `JOBS` if the box can
+  take it; don't reintroduce `PROBE_JOBS`.
 - `aws-cli` version comes from Alpine's package; unpinned.
 - `-healthcheck` derives its staleness threshold from `INTERVAL_HOURS` (2x), so
   it no longer disagrees with the schedule the way the old fixed 48h did.
