@@ -124,6 +124,13 @@ S3 natively (via the AWS SDK) and can be pointed at any endpoint; there is no
 | `S3_SESSION_TOKEN`     | *(empty)*      | Temporary/STS credentials only                    |
 | `S3_FORCE_PATH_STYLE`  | `auto`         | `auto` = path-style when an endpoint is set       |
 | `S3_PREFIX`            | `github-stars` | Key prefix inside the bucket                      |
+| `S3_PART_SIZE_MB`      | `64`           | Multipart part size; 5 is the minimum S3 allows    |
+| `S3_UPLOAD_CONCURRENCY`| `4`            | Parallel parts per upload                          |
+
+Large bundles are uploaded **multipart** automatically. A single-shot `PutObject`
+is capped at 5 GiB on AWS and often far lower on S3-compatible providers, which
+shows up as `EntityTooLarge`; the part size also sets the object-size ceiling,
+since S3 permits at most 10,000 parts (64 MiB parts → 640 GiB).
 
 ### Schedule and behavior
 

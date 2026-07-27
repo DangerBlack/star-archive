@@ -13,6 +13,11 @@ import (
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
 	awscfg "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	// NOTE: feature/s3/manager is marked deprecated in favour of
+	// feature/s3/transfermanager, but that replacement is still v0.x with an
+	// unstable API. For a backup tool the stable v1 interface is the right
+	// trade; revisit when transfermanager reaches v1.
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -20,11 +25,12 @@ import (
 // never deletes anything from the bucket, so there is no delete path to call by
 // accident. The credentials it is given need PutObject only.
 type Uploader struct {
-	client *s3.Client
-	bucket string
-	dryRun bool
-	quiet  bool
-	max    int
+	client   *s3.Client
+	uploader *manager.Uploader
+	bucket   string
+	dryRun   bool
+	quiet    bool
+	max      int
 }
 
 func NewUploader(ctx context.Context, c *Config) (*Uploader, error) {
@@ -56,12 +62,27 @@ func NewUploader(ctx context.Context, c *Config) (*Uploader, error) {
 		s3opts = append(s3opts, func(o *s3.Options) { o.UsePathStyle = true })
 	}
 
+	client := s3.NewFromConfig(base, s3opts...)
+
+	// Bundles routinely exceed the single-shot PutObject limit -- 5 GiB on AWS,
+	// and S3-compatible providers frequently cap it far lower, which surfaces as
+	// "EntityTooLarge". The transfer manager splits large objects into a
+	// multipart upload automatically and leaves small ones as a single PUT.
+	//
+	// Part size matters: S3 allows at most 10,000 parts, so the part size sets
+	// the ceiling on object size (64 MiB parts -> 640 GiB).
+	up := manager.NewUploader(client, func(m *manager.Uploader) {
+		m.PartSize = int64(c.S3PartSizeMB) * 1024 * 1024
+		m.Concurrency = c.S3UploadConcurrency
+	})
+
 	return &Uploader{
-		client: s3.NewFromConfig(base, s3opts...),
-		bucket: c.S3Bucket,
-		dryRun: c.DryRun,
-		quiet:  c.Quiet,
-		max:    c.MaxRetries,
+		client:   client,
+		uploader: up,
+		bucket:   c.S3Bucket,
+		dryRun:   c.DryRun,
+		quiet:    c.Quiet,
+		max:      c.MaxRetries,
 	}, nil
 }
 
@@ -80,7 +101,8 @@ func (u *Uploader) PutFile(ctx context.Context, path, key string) error {
 		if err != nil {
 			return err
 		}
-		_, err = u.client.PutObject(ctx, &s3.PutObjectInput{
+		// Multipart when the file exceeds PartSize, a plain PUT otherwise.
+		_, err = u.uploader.Upload(ctx, &s3.PutObjectInput{
 			Bucket: awsv2.String(u.bucket),
 			Key:    awsv2.String(key),
 			Body:   f,

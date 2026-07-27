@@ -128,6 +128,21 @@ mk_stars() {
 
 mark_deleted() { printf '%s\n' "$@" > "$TMP/api/_deleted"; }
 
+# Build an origin whose bundle exceeds S3's 5 MiB minimum part size, so the
+# transfer manager is forced down the multipart path. Content is random because
+# git would otherwise compress it away.
+mk_big_origin() {
+  # Separate locals: on one line, $name would not yet be set when $d is built.
+  local name="$1" mb="$2"
+  local d="$TMP/src/$name"
+  mkdir -p "$d"; git init -q -b main "$d"
+  ( cd "$d" && git config user.email t@t && git config user.name t
+    head -c "$(( mb * 1024 * 1024 ))" /dev/urandom > blob.bin
+    git add . && git commit -qm "big" ) >/dev/null 2>&1
+  git clone -q --bare "$d" "$TMP/origins/acme/$name.git"
+  git --git-dir="$TMP/origins/acme/$name.git" symbolic-ref HEAD refs/heads/main
+}
+
 # run translates the MOCK_* knobs into control files (read per request by the
 # stub server) so test bodies stay identical across implementations.
 run() {
@@ -270,6 +285,29 @@ chk "token absent from output"      "$(echo "$out" | grep -c ghp_testtoken123)" 
 chk "ping URL absent from output"   "$(echo "$out" | grep -c SECRETUUID)" "0"
 chk "token absent from disk"        "$(grep -rl ghp_testtoken123 "$TMP/data" "$HOME/.gitconfig" 2>/dev/null | wc -l)" "0"
 chk "token absent from S3 objects"  "$(grep -rl ghp_testtoken123 "$TMP/s3" 2>/dev/null | wc -l)" "0"
+
+group "Large bundles use multipart upload, not a single PutObject"
+# Regression: uploading with PutObject alone fails on real providers with
+# "EntityTooLarge" once a bundle passes their single-shot limit.
+mk_big_origin big 7
+mk_stars big
+rm -rf "$TMP/data"; : > "$TMP/aws.log"
+out=$(S3_PART_SIZE_MB=5 run); rc=$?
+chk "run succeeds"                  "$rc" "0"
+chk "large bundle reached S3"       "$([ -f "$TMP/s3/github-stars/bundles/acme/big.bundle" ] && echo yes)" "yes"
+chk "counters"                      "$(state | grep -o 'archived=1')" "archived=1"
+if [ "$IMPL" = "go" ]; then
+  # Mechanism check: only the Go path drives multipart itself. The legacy shell
+  # version delegates to `aws s3 cp`, which handles chunking internally, so the
+  # mock never sees these calls.
+  chk "multipart was initiated"     "$(grep -c 'mpu-init .*big.bundle' "$TMP/aws.log")" "1"
+  chk "more than one part uploaded" "$([ "$(grep -c 'mpu-part' "$TMP/aws.log")" -ge 2 ] && echo yes)" "yes"
+fi
+# The reassembled bundle must be byte-identical, or multipart ordering is wrong.
+rm -rf "$TMP/bigrestore"
+git clone -q "$TMP/s3/github-stars/bundles/acme/big.bundle" "$TMP/bigrestore" 2>/dev/null
+chk "multipart bundle is intact"    "$([ -d "$TMP/bigrestore/.git" ] && echo yes)" "yes"
+chk "large blob restored bit-exact" "$(sha256sum "$TMP/bigrestore/blob.bin" 2>/dev/null | cut -d" " -f1)" "$(sha256sum "$TMP/src/big/blob.bin" | cut -d" " -f1)"
 
 group "Dry run changes nothing"
 mk_stars alpha beta gamma

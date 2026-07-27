@@ -38,6 +38,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,6 +122,16 @@ func githubHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write(body)
 }
 
+// Multipart upload state. The archiver uses the SDK transfer manager, which
+// splits large bundles into a multipart upload, so the stub must implement the
+// three-call dance or large-object uploads go untested.
+var (
+	mpMu    sync.Mutex
+	mpParts = map[string]map[int][]byte{} // uploadId -> partNumber -> bytes
+	mpKey   = map[string]string{}         // uploadId -> key
+	mpSeq   int
+)
+
 func s3Handler(w http.ResponseWriter, r *http.Request) {
 	// Path-style addressing: /<bucket>/<key...>
 	trimmed := strings.TrimPrefix(r.URL.Path, "/")
@@ -130,12 +141,88 @@ func s3Handler(w http.ResponseWriter, r *http.Request) {
 		key = parts[1]
 	}
 
+	q := r.URL.Query()
+
 	switch {
 	case r.Method == http.MethodDelete,
-		r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+		r.Method == http.MethodPost && q.Has("delete"):
 		// Must never happen. Recorded so the suite fails loudly on it.
 		record(callLog, "VIOLATION-DELETE %s", key)
 		w.WriteHeader(http.StatusForbidden)
+
+	// --- multipart: initiate ---
+	case r.Method == http.MethodPost && q.Has("uploads"):
+		mpMu.Lock()
+		mpSeq++
+		id := fmt.Sprintf("upload-%d", mpSeq)
+		mpParts[id] = map[int][]byte{}
+		mpKey[id] = key
+		mpMu.Unlock()
+		record(callLog, "mpu-init %s", key)
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+			`<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>%s</Key>`+
+			`<UploadId>%s</UploadId></InitiateMultipartUploadResult>`, key, id)
+
+	// --- multipart: one part ---
+	case r.Method == http.MethodPut && q.Has("uploadId") && q.Has("partNumber"):
+		id := q.Get("uploadId")
+		n, _ := strconv.Atoi(q.Get("partNumber"))
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mpMu.Lock()
+		if mpParts[id] == nil {
+			mpMu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		mpParts[id][n] = body
+		mpMu.Unlock()
+		record(callLog, "mpu-part %s #%d %d bytes", key, n, len(body))
+		w.Header().Set("ETag", fmt.Sprintf(`"part-%d"`, n))
+		w.WriteHeader(http.StatusOK)
+
+	// --- multipart: complete (assemble parts in order) ---
+	case r.Method == http.MethodPost && q.Has("uploadId"):
+		id := q.Get("uploadId")
+		mpMu.Lock()
+		parts := mpParts[id]
+		delete(mpParts, id)
+		delete(mpKey, id)
+		mpMu.Unlock()
+		if parts == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		nums := make([]int, 0, len(parts))
+		for n := range parts {
+			nums = append(nums, n)
+		}
+		sort.Ints(nums)
+		dst := filepath.Join(s3Root, filepath.FromSlash(key))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		f, err := os.Create(dst)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		total := 0
+		for _, n := range nums {
+			f.Write(parts[n])
+			total += len(parts[n])
+		}
+		f.Close()
+		record(callLog, "put %s (multipart, %d parts, %d bytes)", key, len(nums), total)
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+			`<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>%s</Key>`+
+			`<ETag>"done"</ETag></CompleteMultipartUploadResult>`, key)
 
 	case r.Method == http.MethodPut:
 		if key == "" {

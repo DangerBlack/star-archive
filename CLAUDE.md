@@ -221,6 +221,16 @@ Decisions to preserve:
   appear in the `environment:` block — `RUN_ONCE` was missing entirely.
 - **Binding a stub to `0.0.0.0` makes `Addr()` report `[::]`**, which is not a
   usable URL host; `stubsrv` therefore has a separate `-advertise` flag.
+- **Bundle uploads must go through the transfer manager, never bare
+  `PutObject`.** Single-shot PUT is capped at 5 GiB on AWS and much lower on some
+  S3-compatible providers; `aquasecurity/trivy` hit `EntityTooLarge` on Cubbit.
+  `S3_PART_SIZE_MB` also bounds max object size (10,000 parts max).
+  `feature/s3/manager` is marked deprecated for `transfermanager`, but the latter
+  is still v0.x — stay on the stable v1 until it ships v1.
+- **Bind mounts do NOT inherit ownership from the image** (named volumes do). A
+  host `/data` owned by root fails for uid 10001; either `chown -R 10001:10001`
+  it or run the container with `user:` set to the host owner (possible because no
+  writable HOME is needed).
 - Private starred repos need `repo` scope on a classic token; a **fine-grained
   read-only** token is strongly preferred (a backup tool should never hold push
   rights).

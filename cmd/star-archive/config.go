@@ -22,6 +22,11 @@ type Config struct {
 	S3SecretKey      string
 	S3SessionToken   string
 
+	// Multipart tuning. PartSize sets the ceiling on object size, because S3
+	// permits at most 10,000 parts per upload.
+	S3PartSizeMB        int
+	S3UploadConcurrency int
+
 	Dest     string
 	WorkDir  string
 	StateDir string
@@ -125,6 +130,22 @@ func LoadConfig() (*Config, error) {
 	c.S3AccessKeyID = env("S3_ACCESS_KEY_ID", "")
 	c.S3SecretKey = env("S3_SECRET_ACCESS_KEY", "")
 	c.S3SessionToken = env("S3_SESSION_TOKEN", "")
+
+	var err0 error
+
+	if c.S3PartSizeMB, err0 = envInt("S3_PART_SIZE_MB", 64); err0 != nil {
+		return nil, err0
+	}
+	if c.S3PartSizeMB < 5 {
+		// S3's minimum part size; smaller values are rejected by the API.
+		c.S3PartSizeMB = 5
+	}
+	if c.S3UploadConcurrency, err0 = envInt("S3_UPLOAD_CONCURRENCY", 4); err0 != nil {
+		return nil, err0
+	}
+	if c.S3UploadConcurrency < 1 {
+		c.S3UploadConcurrency = 1
+	}
 
 	c.Dest = env("DEST", "/data/repos")
 	c.WorkDir = env("WORK_DIR", "/data/work")
