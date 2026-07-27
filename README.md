@@ -1,11 +1,32 @@
 # GitHub Star Archive → S3
 
-Archives **all** of your starred GitHub repositories to any S3-compatible bucket
-as **one `git bundle` per repo**.
+> *"It's on GitHub" is a hosting arrangement, not a preservation strategy.*
 
-The threat this defends against is **a repo disappearing from GitHub** — deleted
-by its owner, DMCA'd, made private, or the account banned. It is not primarily
-about protecting against your own data loss.
+On **23 July 2026**, India's Ministry of Home Affairs ordered GitHub to disable
+the repository for **BitChat** — not over any specific infringing file, but
+because Bluetooth mesh messaging keeps working during a government-imposed
+internet shutdown. **Briar** and **Bridgefy** got matching orders on the app
+stores. GitHub complied.
+([TechCrunch](https://techcrunch.com/2026/07/24/indias-move-against-jack-dorseys-bitchat-sparks-legal-debate/),
+[MediaNama](https://www.medianama.com/2026/07/223-github-bitchat-home-ministry-order/),
+[MediaNama on the wider sweep](https://www.medianama.com/2026/07/223-government-targets-bitchat-briar-bridgefy/))
+
+So: that star you added because the code was interesting? It exists at the
+pleasure of a hosting company, its owner's continued interest, and whichever
+ministry filed the most recent notice. None of those three has promised you
+anything.
+
+This tool assumes all three will eventually let you down.
+
+It archives **every repository you've starred** to any S3-compatible bucket as
+**one `git bundle` per repo** — a real, clone-able git artifact, not a tarball of
+someone's opinion about what mattered.
+
+The threat model is specifically **a repo disappearing from GitHub**: deleted by
+its owner, DMCA'd, taken down by government order, made private, or the account
+banned. It is *not* primarily about protecting you from your own data loss —
+which is why it will never delete anything, and why it tells you loudly when
+something you archived has stopped existing upstream.
 
 That framing drives every design decision below.
 
@@ -305,10 +326,62 @@ log output, so it constrains behavior rather than implementation.
 `test/stubsrv` provides stub GitHub, S3 and health-ping endpoints, so the suite
 exercises the real binary over real HTTP without touching the network.
 
+## How this was built, and how much to trust it
+
+**This is vibecoded.** It was designed and written in a single extended session
+of AI pair-programming (Claude Opus 5), with a human directing the architecture
+and calling the shots on every trade-off. That's a disclosure, not an apology —
+but calibrate accordingly, and read the rest of this section before pointing it
+at anything you care about.
+
+What that means concretely, stated as plainly as possible:
+
+**Tested.** 73 black-box assertions, green in CI, covering the deletion-detection
+path, multipart uploads, hostile input, secret leakage, and **two full restore
+drills** — including restoring a repo that had been "deleted" upstream. The suite
+only sets environment variables and inspects S3 keys, state files and log output,
+so it constrains behavior rather than implementation.
+
+**Actually run.** One real deployment: 408 starred repos, ~37 GB, against Cubbit
+DS3. Not a hypothetical.
+
+**Bugs that only the live run found**, all now regression-tested:
+
+| Bug | Why stubs missed it |
+|---|---|
+| `EntityTooLarge` on big bundles | test bundles were kilobytes; real providers cap single-shot PUT |
+| Bind-mount ownership | named volumes inherit uid from the image, bind mounts don't |
+| Stale `.bundle.lock` blocking repos forever | needed a killed run to produce one |
+
+That table is the honest argument for and against this tool at once: the tests
+are real and they still didn't catch everything, which is true of all tests.
+
+**Not audited by anyone else. One user. No stable release.** If you are trusting
+it with the only surviving copy of something, do the thing you should do with any
+backup tool and **verify a restore yourself** before you need it:
+
+```bash
+aws s3 cp s3://$S3_BUCKET/github-stars/bundles/owner/repo.bundle . \
+  --endpoint-url $S3_ENDPOINT_URL
+git clone repo.bundle && cd repo && git log --oneline | head
+```
+
 ## Known gaps
 
-- Never run against a live GitHub account and real bucket.
 - `git clone --mirror` fetches every ref the remote advertises, which on GitHub
   may include `refs/pull/*`. If actual disk use greatly exceeds the `DRY_RUN`
   estimate, that is the first thing to check; a restricted refspec is the fix.
+- Upstream **history rewrites are archived silently**. A force-push that destroys
+  history produces a smaller bundle with no warning; your protection is bucket
+  versioning plus the retention window you configure, not a notification.
 - Secondary rate limits are handled only insofar as GitHub sends `Retry-After`.
+- Base images are not pinned by digest, so `git` CVEs are patched only when you
+  rebuild.
+
+## License
+
+[MIT](LICENSE).
+
+Archiving other people's repositories does not change their licensing. A bundle
+carries the upstream project's own license along with its history; this license
+covers the archiver, not the archive.
