@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -62,15 +63,40 @@ func runGit(ctx context.Context, timeout int, args ...string) (string, error) {
 	return buf.String(), err
 }
 
-// refDigest hashes the remote's advertised refs. This is the change detector:
-// ls-remote needs no local objects, so dormant repos cost nothing.
-func (a *Archiver) refDigest(ctx context.Context, cloneURL string) (string, string, error) {
-	out, err := runGit(ctx, a.cfg.LsRemoteTimeout, "ls-remote", cloneURL)
+// refDigests hashes the remote's advertised refs two ways. This is the change
+// detector: ls-remote needs no local objects, so dormant repos cost nothing.
+//
+// canonical sorts the lines first. Git does not guarantee the order in which a
+// server advertises refs, and it can differ across protocol versions or
+// server-side changes. Hashing raw output would then yield a new digest for an
+// unchanged repo, so every repo would look changed on every run -- re-bundling
+// and re-uploading everything forever, indistinguishable from the skip feature
+// being broken.
+//
+// raw is the digest of the unsorted output, which is what versions before this
+// change stored. It is returned so an existing archive still matches and is not
+// needlessly re-uploaded; see the migration note in Archive.
+func (a *Archiver) refDigests(ctx context.Context, cloneURL string) (canonical, raw, out string, err error) {
+	out, err = runGit(ctx, a.cfg.LsRemoteTimeout, "ls-remote", cloneURL)
 	if err != nil {
-		return "", out, err
+		return "", "", out, err
 	}
-	sum := sha256.Sum256([]byte(out))
-	return hex.EncodeToString(sum[:]), out, nil
+
+	rawSum := sha256.Sum256([]byte(out))
+	raw = hex.EncodeToString(rawSum[:])
+
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	cleaned := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if l = strings.TrimSpace(l); l != "" {
+			cleaned = append(cleaned, l)
+		}
+	}
+	sort.Strings(cleaned)
+	canonSum := sha256.Sum256([]byte(strings.Join(cleaned, "\n")))
+	canonical = hex.EncodeToString(canonSum[:])
+
+	return canonical, raw, out, nil
 }
 
 func (a *Archiver) mirrorPath(fullName string) string {
@@ -83,14 +109,23 @@ func (a *Archiver) Archive(ctx context.Context, r Repo) Status {
 	target := a.mirrorPath(r.FullName)
 
 	// --- 1. change detection ---
-	digest, out, err := a.refDigest(ctx, r.CloneURL)
+	digest, rawDigest, out, err := a.refDigests(ctx, r.CloneURL)
 	if err != nil {
 		warnf("%s: ls-remote failed", r.FullName)
 		warnBlock(out)
 		return StatusFailed
 	}
 	prev, _ := a.st.RefDigest(r.FullName)
-	if prev != "" && prev == digest {
+	if prev != "" && (prev == digest || prev == rawDigest) {
+		// Accepting rawDigest too keeps this change free to adopt: an archive
+		// recorded by an earlier version stored the unsorted hash, and without
+		// this every repo would be re-bundled and re-uploaded once. Rewrite it
+		// in canonical form so the fallback is needed only once per repo.
+		if prev != digest {
+			if err := a.st.SetRefDigest(r.FullName, digest); err != nil {
+				warnf("%s: could not migrate ref digest: %v", r.FullName, err)
+			}
+		}
 		progressf(q, "unchanged %s", r.FullName)
 		return StatusUnchanged
 	}

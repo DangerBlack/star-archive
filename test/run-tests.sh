@@ -261,6 +261,25 @@ chk "ping URL absent from output"   "$(echo "$out" | grep -c SECRETUUID)" "0"
 chk "token absent from disk"        "$(grep -rl ghp_testtoken123 "$TMP/data" "$HOME/.gitconfig" 2>/dev/null | wc -l)" "0"
 chk "token absent from S3 objects"  "$(grep -rl ghp_testtoken123 "$TMP/s3" 2>/dev/null | wc -l)" "0"
 
+group "A digest stored by an older version is honoured, not re-uploaded"
+# The change detector now hashes SORTED ls-remote output, because advertisement
+# order is not guaranteed. Older versions hashed the raw output. Accepting both
+# is what stops a format change from forcing a full re-archive of every repo.
+mk_stars alpha
+rm -rf "$TMP/data"; run >/dev/null                      # establishes a digest
+raw=$(git ls-remote "$TMP/origins/acme/alpha.git" | sha256sum | cut -d" " -f1)
+printf '%s\n' "$raw" > "$TMP/data/state/refs/acme__alpha"   # simulate the old format
+: > "$TMP/aws.log"
+run >/dev/null
+chk "old-format digest accepted"    "$(state | grep -o 'archived=0 unchanged=1')" "archived=0 unchanged=1"
+chk "nothing re-uploaded"           "$(grep -c 'bundles/' "$TMP/aws.log")" "0"
+chk "digest rewritten canonically"  "$([ "$(cat "$TMP/data/state/refs/acme__alpha")" != "$raw" ] && echo yes)" "yes"
+# And a genuine change must still be detected after the migration.
+( cd "$TMP/src/alpha" && echo more > extra && git add . && git commit -qm more ) >/dev/null 2>&1
+git -C "$TMP/src/alpha" push -q "$TMP/origins/acme/alpha.git" main
+run >/dev/null
+chk "real change still detected"    "$(state | grep -o 'archived=1 unchanged=0')" "archived=1 unchanged=0"
+
 group "Large bundles use multipart upload, not a single PutObject"
 # Regression: uploading with PutObject alone fails on real providers with
 # "EntityTooLarge" once a bundle passes their single-shot limit.

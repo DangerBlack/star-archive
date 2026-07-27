@@ -242,6 +242,12 @@ Decisions to preserve:
   `refs/pull/*`. Unverified against a live repo; if actual disk >> estimate,
   that's the first thing to check, and a restricted refspec is the fix.
 - Secondary rate limits handled only insofar as GitHub sends `Retry-After`.
+- **The ref digest hashes SORTED `ls-remote` output.** Git does not guarantee
+  advertisement order; hashing raw output risks a new digest for an unchanged
+  repo, which would re-bundle and re-upload everything every run. Change
+  detection compares against both the canonical and the legacy raw digest, so a
+  format change never forces a full re-archive — keep that fallback if you ever
+  touch the digest again.
 - **`JOBS` (4) governs one phase, deliberately.** Splitting probe concurrency
   from archive concurrency was considered and rejected: at 408 repos the
   `ls-remote` sweep costs ~100s at JOBS=4, which is noise on a weekly schedule
