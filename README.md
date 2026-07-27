@@ -2,19 +2,29 @@
 
 > *"It's on GitHub" is a hosting arrangement, not a preservation strategy.*
 
-On **23 July 2026**, India's Ministry of Home Affairs ordered GitHub to disable
-the repository for **BitChat** — not over any specific infringing file, but
-because Bluetooth mesh messaging keeps working during a government-imposed
-internet shutdown. **Briar** and **Bridgefy** got matching orders on the app
-stores. GitHub complied.
+On **23 July 2026**, India's Cyber Crime Coordination Centre — part of the
+Ministry of Home Affairs — ordered GitHub to remove three **BitChat**
+repositories under Section 79(3)(b) of the IT Act, reportedly giving it **three
+hours** to comply. The stated basis was not any specific infringing file. It was
+that Bluetooth mesh messaging keeps working during a government-imposed internet
+shutdown. **Briar** and **Bridgefy** were targeted in parallel at the app stores.
+
+Whether GitHub actually complied is, as of this writing, **disputed**. TechCrunch
+found the repositories still reachable from India and no matching entry in
+GitHub's public takedown log; other outlets reported removal, and notices sent to
+people who had forked the code.
 ([TechCrunch](https://techcrunch.com/2026/07/24/indias-move-against-jack-dorseys-bitchat-sparks-legal-debate/),
-[MediaNama](https://www.medianama.com/2026/07/223-github-bitchat-home-ministry-order/),
+[CoinDesk](https://www.coindesk.com/tech/2026/07/24/india-orders-takedown-of-jack-dorsey-s-bitcoin-linked-messaging-app-bitchat),
 [MediaNama on the wider sweep](https://www.medianama.com/2026/07/223-government-targets-bitchat-briar-bridgefy/))
 
-So: that star you added because the code was interesting? It exists at the
+Which is rather the point. Nobody outside those rooms can currently tell you
+whether that code will be there tomorrow. It depends on a company's lawyers, a
+ministry's patience, and a three-hour clock — none of which you control, and none
+of which will consult you.
+
+So that star you added because the code was interesting? It persists at the
 pleasure of a hosting company, its owner's continued interest, and whichever
-ministry filed the most recent notice. None of those three has promised you
-anything.
+ministry filed the most recent notice. None of those three promised you anything.
 
 This tool assumes all three will eventually let you down.
 
