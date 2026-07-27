@@ -1,0 +1,48 @@
+services:
+  star-backup:
+    build: .
+    environment:
+      # --- required ---
+      GITHUB_TOKEN: ${GITHUB_TOKEN}
+      S3_BUCKET: ${S3_BUCKET}
+      # --- S3 target ---
+      S3_PREFIX: ${S3_PREFIX:-github-stars}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_SESSION_TOKEN: ${S3_SESSION_TOKEN:-}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-auto}
+      # --- schedule / behavior ---
+      # Never hardcode a literal here: it would silently override .env, and a
+      # DRY_RUN that doesn't take effect turns an estimate into a real backup.
+      INTERVAL_HOURS: ${INTERVAL_HOURS:-168}
+      RUN_ONCE: ${RUN_ONCE:-false}
+      DRY_RUN: ${DRY_RUN:-false}
+      JOBS: ${JOBS:-4}
+      QUIET: ${QUIET:-false}
+      # --- repo selection ---
+      INCLUDE_REPOS: ${INCLUDE_REPOS:-}
+      EXCLUDE_REPOS: ${EXCLUDE_REPOS:-}
+      MAX_REPO_SIZE_MB: ${MAX_REPO_SIZE_MB:-0}
+      # --- git LFS ---
+      MIRROR_LFS: ${MIRROR_LFS:-false}
+      LFS_RETRY_AFTER_HOURS: ${LFS_RETRY_AFTER_HOURS:-168}
+      # --- health monitoring ---
+      HEALTHCHECK_URL: ${HEALTHCHECK_URL:-}
+      HEALTHCHECK_STYLE: ${HEALTHCHECK_STYLE:-healthchecks}
+    volumes:
+      - star-data:/data
+    restart: unless-stopped
+    stop_grace_period: 5m
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /root
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  star-data:

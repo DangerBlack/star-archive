@@ -1,0 +1,7 @@
+# Real configuration: contains the GitHub token, S3 credentials and the
+# healthcheck ping URL. Never commit this.
+.env
+
+# Local data / test leftovers
+data/
+*.bundle

@@ -1,0 +1,58 @@
+#!/bin/bash
+# Mock curl covering the three call shapes the tool makes.
+#
+#   1. GET /user/starred?...&page=N   -> serves $MOCK_API/pageN.json
+#   2. GET /repos/<owner>/<name>      -> 404 if listed in $MOCK_DELETED, else 200
+#   3. health ping (any other host)   -> logged to $PING_LOG
+#
+# Knobs:
+#   MOCK_STATUS  force this HTTP status on the starred-list call
+#   MOCK_HDRS    extra response header line (e.g. "retry-after: 2")
+#   PING_FAIL    make health pings fail
+set -u
+
+body=/dev/null; hdr=/dev/null; url=""; wfmt=""; data=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) body="$2"; shift 2 ;;
+    -D) hdr="$2"; shift 2 ;;
+    -w) wfmt="$2"; shift 2 ;;
+    --data-raw) data="$2"; shift 2 ;;
+    http*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+
+# --- health ping ---
+if [ -n "${PING_HOST:-}" ] && [[ "$url" == *"$PING_HOST"* ]]; then
+  printf 'PING %s body=[%s]\n' "$url" "$data" >> "${PING_LOG:-/dev/null}"
+  [ -n "${PING_FAIL:-}" ] && exit 22
+  exit 0
+fi
+
+# --- single repo probe: does this repo still exist? ---
+if [[ "$url" == *"api.github.com/repos/"* ]]; then
+  name="${url#*api.github.com/repos/}"
+  if grep -qxF "$name" "${MOCK_DELETED:-/dev/null}" 2>/dev/null; then
+    echo -n 404
+  else
+    echo -n 200
+  fi
+  exit 0
+fi
+
+# --- starred list, paginated ---
+page=1
+[[ "$url" =~ [\&\?]page=([0-9]+) ]] && page="${BASH_REMATCH[1]}"
+src="$MOCK_API/page${page}.json"
+[ -f "$src" ] || src="$MOCK_API/empty.json"
+cp "$src" "$body"
+
+if [ -n "${MOCK_STATUS:-}" ]; then
+  printf 'HTTP/2 %s\r\n%s\r\n\r\n' "$MOCK_STATUS" "${MOCK_HDRS:-}" > "$hdr"
+  [ -n "$wfmt" ] && echo -n "$MOCK_STATUS"
+  exit 0
+fi
+printf 'HTTP/2 200\r\nx-ratelimit-remaining: 4999\r\n\r\n' > "$hdr"
+[ -n "$wfmt" ] && echo -n 200
+exit 0
