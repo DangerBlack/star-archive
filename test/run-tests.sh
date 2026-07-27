@@ -59,7 +59,14 @@ setup() {
     git --git-dir="$TMP/origins/acme/$r.git" symbolic-ref HEAD refs/heads/main
   done
 
+  # Isolate git configuration. GIT_CONFIG_GLOBAL is explicit and absolute:
+  # relying on HOME alone is not enough, because git may resolve the global
+  # config via XDG paths instead. This suite writes a url.insteadOf rewrite for
+  # https://github.com/, so leaking it into the real config would silently
+  # redirect every github.com clone and push on the machine to a temp directory.
   export HOME="$TMP/home"
+  export GIT_CONFIG_GLOBAL="$TMP/home/.gitconfig"
+  : > "$GIT_CONFIG_GLOBAL"
   # Rewrite github.com clone URLs to the local origins.
   git config --global --replace-all url."$TMP/origins/".insteadOf "https://github.com/"
 

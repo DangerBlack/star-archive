@@ -242,6 +242,12 @@ Decisions to preserve:
   `refs/pull/*`. Unverified against a live repo; if actual disk >> estimate,
   that's the first thing to check, and a restricted refspec is the fix.
 - Secondary rate limits handled only insofar as GitHub sends `Retry-After`.
+- **The test suite MUST set `GIT_CONFIG_GLOBAL`, not just `HOME`.** It writes a
+  `url.insteadOf` rewrite for `https://github.com/` so clones hit local origins.
+  Leaking that into a real global config silently redirects every github.com
+  clone and push on the machine to a temp directory — this happened during
+  development. `HOME` alone is insufficient because git can resolve the global
+  config via XDG paths.
 - **`WORK_DIR` is wiped wholesale at the start of each run, not by suffix.** A run
   killed mid-bundle leaves git's `<name>.bundle.lock`, which does not match
   `*.bundle`; git then refuses to bundle that repo on every later run
