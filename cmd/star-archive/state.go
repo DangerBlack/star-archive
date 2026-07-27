@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,6 +30,18 @@ type State struct {
 func NewState(dir string) (*State, error) {
 	for _, sub := range []string{"refs", "meta", "lfs_failed"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			// A volume created by an older, root-running version of this image
+			// has root-owned contents that the unprivileged user cannot write.
+			// Docker seeds ownership from the image for *fresh* volumes, so this
+			// only affects upgrades -- say so, because the error alone is
+			// mystifying.
+			if errors.Is(err, os.ErrPermission) {
+				return nil, fmt.Errorf(
+					"%w\n      This container runs unprivileged (uid %d). If the volume was created "+
+						"by an\n      older root-running version, fix its ownership once:\n"+
+						"        docker run --rm -v <volume>:/data alpine chown -R %d:%d /data",
+					err, os.Getuid(), os.Getuid(), os.Getgid())
+			}
 			return nil, err
 		}
 	}

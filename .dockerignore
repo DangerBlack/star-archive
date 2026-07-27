@@ -1,0 +1,29 @@
+# Everything here is excluded from the build context, so it is never sent to the
+# Docker daemon and cannot be captured by a COPY.
+
+# Secrets. The Dockerfile does not COPY this today, but it has no business being
+# in the build context or the build cache either.
+.env
+.env.*
+!.env.example
+
+# Build output — the binary is compiled inside the builder stage.
+/star-archive
+/test/stubsrv/stubsrv
+
+# Local data and test leftovers
+data/
+*.bundle
+
+# Version control and CI metadata: not needed to compile.
+.git
+.gitignore
+.github
+
+# Docs and tooling that do not affect the build.
+README.md
+CLAUDE.md
+Makefile
+docker-compose.yml
+legacy/
+test/
